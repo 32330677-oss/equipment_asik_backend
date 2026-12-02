@@ -174,7 +174,7 @@ function rateSummary(r) {
       'hourly price = monthly / working days of the month / hours per day (unless an exception is typed for the month)',
       'each working day is due its hours: missing hours deducted, extra hours paid as overtime or used to cover missing hours',
       n(r.overtime_enabled) === 0 && r.overtime_enabled !== undefined && r.overtime_enabled !== null ? 'overtime not paid'
-        : `overtime ${r.overtime_rate !== null && r.overtime_rate !== undefined ? `at ${fmt.num(r.overtime_rate)}/h` : 'at the hourly price'}`,
+        : `overtime${r.overtime_scope === 'OffDays' ? ' only for hours worked on days off (after covering missing hours)' : ''} ${r.overtime_rate !== null && r.overtime_rate !== undefined ? `at ${fmt.num(r.overtime_rate)}/h` : 'at the hourly price'}`,
       'standby: hours given per day by the accountant', `breakdown ${n(r.breakdown_billable_pct)}%`, `breaks ${r.break_policy === 'Paid' ? 'paid' : 'deducted'}`];
     return parts.join(' | ');
   }
