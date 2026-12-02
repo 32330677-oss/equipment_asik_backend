@@ -24,6 +24,8 @@ const FIELDS = {
   standard_hours_per_day: HOURS({ min: 1 }),
   min_billable_hours_per_day: HOURS(),
   overtime_enabled: v.bool(),
+  // 2 Dec 2026: Monthly only — 'OffDays' pays the hours worked on days off only (after covering missing hours); 'All' = as before
+  overtime_scope: v.enumOf(['All', 'OffDays']),
   overtime_threshold_hours: HOURS(),
   overtime_rate: MONEY(),
   overtime_multiplier: v.number({ min: 0.5, max: 5, decimals: 2 }),
@@ -69,6 +71,9 @@ function checkCard(card) {
   if (mode !== 'Daily' && Number(card.second_shift_pct || 0) > 0) f.second_shift_pct = 'only for Daily billing';
   if (!card.shift_type) card.shift_type = null;
   if (card.shift_type && mode !== 'Monthly') f.shift_type = 'only for Monthly billing (a Day card and a Night card, each shift at its own monthly price)';
+  if (!card.overtime_scope) card.overtime_scope = 'All';
+  if (card.overtime_scope === 'OffDays' && mode !== 'Monthly') f.overtime_scope = 'days off only is for Monthly billing';
+  else if (card.overtime_scope === 'OffDays' && !card.overtime_enabled) f.overtime_scope = 'days off only needs Pay overtime on';
   if (mode === 'Monthly') card.monthly_divisor = 'MonthDays';
   if (card.second_shift_pct === null || card.second_shift_pct === undefined) card.second_shift_pct = 0;
   if (card.operator_included && card.operator_daily_rate != null) f.operator_daily_rate = 'only allowed when operator_included is false';

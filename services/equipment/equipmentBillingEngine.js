@@ -306,7 +306,7 @@ function monthHours(rows, rate, mo) {
     ? [...byDate.entries()].filter(([, list]) => !list.every((r) => r.day_status === 'Holiday')).map(([k]) => k)
     : mo.workingDates);
   const h = { dayMin, work: 0, standby: 0, breakdown: 0, credit: 0, done: 0, workedDays: 0,
-    bdMin: 0, absenceMin: 0, absentDays: 0, shortMin: 0, extraMin: 0, freeUsedMin: 0, days: [] };
+    bdMin: 0, absenceMin: 0, absentDays: 0, shortMin: 0, extraMin: 0, offExtraMin: 0, freeUsedMin: 0, days: [] };
   const dates = [...new Set([...working, ...byDate.keys()])].sort();
   for (const d of dates) {
     const list = byDate.get(d) || [];
@@ -322,7 +322,7 @@ function monthHours(rows, rate, mo) {
     h.done += done;
     const show = d.startsWith('#') ? null : d;
     if (!working.has(d)) {
-      if (done > 0) { h.extraMin += done; h.days.push({ date: show, kind: 'off', done: done / 60, extra: done / 60 }); }
+      if (done > 0) { h.extraMin += done; h.offExtraMin += done; h.days.push({ date: show, kind: 'off', done: done / 60, extra: done / 60 }); }
       continue;
     }
     if (!list.some((r) => PRESENT.includes(r.day_status))) {
@@ -352,11 +352,29 @@ function monthHours(rows, rate, mo) {
   h.freeUsedMin = a + s;
   h.extraMin += free;
   h.requiredMin = Math.max(0, Math.round((baseDays - (mo.holidayDays || 0)) * dayMin));
-  for (const k of ['bdMin', 'absenceMin', 'shortMin', 'extraMin', 'done']) h[k] = Math.round(h[k]);
+  for (const k of ['bdMin', 'absenceMin', 'shortMin', 'extraMin', 'offExtraMin', 'done']) h[k] = Math.round(h[k]);
+  h.offExtraMin = Math.min(h.offExtraMin, h.extraMin);
   return h;
 }
 
-const EMPTY_HOURS = { work: 0, standby: 0, breakdown: 0, credit: 0, done: 0, workedDays: 0, bdMin: 0, absenceMin: 0, absentDays: 0, shortMin: 0, extraMin: 0, requiredMin: 0, days: [] };
+const EMPTY_HOURS = { work: 0, standby: 0, breakdown: 0, credit: 0, done: 0, workedDays: 0, bdMin: 0, absenceMin: 0, absentDays: 0, shortMin: 0, extraMin: 0, offExtraMin: 0, requiredMin: 0, days: [] };
+
+// 2 Dec 2026: a monthly card may pay overtime for the hours worked on days off ONLY (overtime_scope 'OffDays', with
+// overtime_enabled). Days off = days that are not deployed working days: the weekly day off, and a day recorded as an
+// official holiday. Their hours first cover the missing hours of the month (automatically, no Admin decision); what is
+// left is paid as overtime. Extra hours of working days are never paid: they stay available to cover what is still
+// missing, only when the Admin decides (offset), as before. Every other card (scope 'All') is billed exactly as before.
+function offDaysOnly(rate) {
+  return monthlyOvertimePaid(rate) && rate.overtime_scope === 'OffDays';
+}
+/** Use of the extra hours of a month so far under 'OffDays': { auto, ot, normal, adminPossible } in minutes. */
+function offDaySplit(h) {
+  const offEx = Math.min(h.offExtraMin || 0, h.extraMin || 0);
+  const missing = (h.absenceMin || 0) + (h.shortMin || 0);
+  const auto = Math.min(offEx, missing);
+  const normal = (h.extraMin || 0) - offEx;
+  return { offEx, auto, ot: offEx - auto, normal, adminPossible: Math.min(normal, missing - auto) };
+}
 
 function offsetWanted(ctx, month) {
   const o = ctx.offset;
@@ -415,7 +433,20 @@ function billMonthly(rows, rate, ctx) {
     const wanted = offsetWanted(ctx, mo.month);
     const possible = Math.max(0, Math.min(available, missingAll - used.off));
     let off = 0; let ot = 0; let stored = 0;
-    if (available >= 0) {
+    const offRule = offDaysOnly(rate);
+    let offDay = null;
+    if (offRule) {
+      // the same rule on the month so far (A) and on what earlier invoices billed (B); the ledger keeps the difference
+      const SA = offDaySplit(A); const SB = offDaySplit(B);
+      const u = prev && prev.used && prev.used[mo.month] ? used : { off: prev ? SB.auto : 0, ot: prev ? SB.ot : 0 };
+      used.off = u.off; used.ot = u.ot;
+      const adminBefore = Math.max(0, u.off - SB.auto); // what an earlier invoice covered by the Admin's decision
+      const admin = wanted ? SA.adminPossible : Math.min(SA.adminPossible, adminBefore);
+      off = SA.auto + admin - u.off;
+      ot = SA.ot - u.ot;
+      stored = SA.normal - admin;
+      offDay = { adminPossibleMin: Math.max(0, SA.adminPossible - adminBefore), offday_extra_hours: SA.offEx / 60, offday_cover_hours: SA.auto / 60, offday_paid_hours: SA.ot / 60, workday_extra_hours: SA.normal / 60 };
+    } else if (available >= 0) {
       off = wanted ? possible : 0;
       if (otPaid) ot = available - off; else stored = available - off;
     } else if (otPaid) {
@@ -426,11 +457,11 @@ function billMonthly(rows, rate, ctx) {
     const otC = rate.overtime_rate !== null && rate.overtime_rate !== undefined ? toCents(rate.overtime_rate) : H;
     if (off !== 0) {
       lines.push({ line_type: 'ExtraHoursOffset', quantity: round4(off / 60), unit: 'h', unit_price_cents: roundCents(H), unit_price_exact: Math.round(H * 10) / 1000,
-        amount_cents: roundCents((off / 60) * H), note: `${mo.month}: extra hours used to cover missing hours (decided by the Admin)`, month: mo.month });
+        amount_cents: roundCents((off / 60) * H), note: offRule ? `${mo.month}: hours worked on days off (and extra hours decided by the Admin) used to cover missing hours` : `${mo.month}: extra hours used to cover missing hours (decided by the Admin)`, month: mo.month });
     }
     if (ot !== 0) {
       lines.push({ line_type: 'Overtime', quantity: round4(ot / 60), unit: 'h', unit_price_cents: roundCents(otC), unit_price_exact: Math.round(otC * 10) / 1000,
-        amount_cents: roundCents((ot / 60) * otC), note: `${mo.month}: extra hours paid as overtime`, month: mo.month });
+        amount_cents: roundCents((ot / 60) * otC), note: offRule ? `${mo.month}: hours worked on days off paid as overtime` : `${mo.month}: extra hours paid as overtime`, month: mo.month });
     }
     t.ot += ot; t.offsetMinutes += off; t.unpaidExtraMinutes += stored; t.baseCents += baseA - baseB;
     t.shortMinutes += (A.absenceMin + A.shortMin) - (B.absenceMin + B.shortMin);
@@ -447,9 +478,10 @@ function billMonthly(rows, rate, ctx) {
       missing_hours: (A.shortMin - B.shortMin) / 60,
       // the month so far: extra and missing hours, and how the extra hours are used
       month_missing_hours: missingAll / 60, month_extra_hours: A.extraMin / 60,
-      offset_used: wanted, offset_hours: off / 60, offset_possible_hours: possible / 60, offset_minutes: off,
+      offset_used: wanted, offset_hours: off / 60, offset_possible_hours: (offRule ? offDay.adminPossibleMin : possible) / 60, offset_minutes: off,
       overtime_paid: otPaid, overtime_hours: ot / 60, overtime_minutes: ot, overtime_price: otPaid ? Math.round(otC * 10) / 1000 : null,
       unpaid_extra_hours: stored / 60,
+      ...(offRule ? { overtime_scope: 'OffDays', offday_extra_hours: offDay.offday_extra_hours, offday_cover_hours: offDay.offday_cover_hours, offday_paid_hours: offDay.offday_paid_hours, workday_extra_hours: offDay.workday_extra_hours } : {}),
       used_before: prev ? { offset_hours: used.off / 60, overtime_hours: used.ot / 60 } : null,
       part: Boolean(pmo),
       billed_before: pmo ? { base_days: TB.baseDays, deployed_working_days: pmo.assignedWorkingDays, required_hours: B.requiredMin / 60, billable_hours: B.done / 60 } : null,
@@ -506,6 +538,6 @@ function billItem(rows, rate, ctx = {}, extras = {}) {
 }
 
 module.exports = {
-  monthlyOvertimePaid, billMonthlySplit, standbyCredit, exactCents, dayMinutes, billItem, billHourly, billDaily, billMonthly, minimumTopUp, otThresholdMin,
+  monthlyOvertimePaid, offDaysOnly, offDaySplit, billMonthlySplit, standbyCredit, exactCents, dayMinutes, billItem, billHourly, billDaily, billMonthly, minimumTopUp, otThresholdMin,
   allowOf, planDay, planDays, dayPlans, plansFor, shiftOrder, blockAllowances,
 };
